@@ -33,6 +33,12 @@ import (
 	"github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/fs/rc" //nolint:misspell // Don't include misspell when running golangci-lint - unknwon is the package author's username
 	"github.com/rclone/rclone/lib/atexit"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
@@ -40,6 +46,107 @@ import (
 	"k8s.io/klog/v2"
 	mount "k8s.io/mount-utils"
 )
+
+// updateSecretWithRefreshedToken updates the Kubernetes secret with the refreshed rclone config.
+func (ns *NodeServer) updateSecretWithRefreshedToken(secretName, namespace string) {
+
+	// Get the refreshed config from rclone
+	serializedConfig, err := config.Data().Serialize()
+	if err != nil {
+		klog.Warningf("Failed to serialize rclone config: %v", err)
+		return
+	}
+
+	// Get the API server address and token
+	host := os.Getenv("KUBERNETES_SERVICE_HOST")
+	port := os.Getenv("KUBERNETES_SERVICE_PORT")
+	token, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/token")
+	if err != nil {
+		klog.Warningf("Failed to read service account token: %v", err)
+		return
+	}
+	// Get the secret first to check if configData exists
+	getURL := fmt.Sprintf("https://%s:%s/api/v1/namespaces/%s/secrets/%s", host, port, namespace, secretName)
+	getRequest, err := http.NewRequest("GET", getURL, nil)
+	if err != nil {
+		klog.Warningf("Failed to create get request: %v", err)
+		return
+	}
+	getRequest.Header.Set("Authorization", "Bearer "+string(token))
+
+	client := &http.Client{}
+	getResponse, err := client.Do(getRequest)
+	if err != nil {
+		klog.Warningf("Failed to get secret: %v", err)
+		return
+	}
+	defer getResponse.Body.Close()
+
+	if getResponse.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(getResponse.Body)
+		klog.Warningf("Failed to get secret: %s", string(body))
+		return
+	}
+
+	var secret struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := json.NewDecoder(getResponse.Body).Decode(&secret); err != nil {
+		klog.Warningf("Failed to decode secret: %v", err)
+		return
+	}
+
+	path := "/data/configData"
+	op := "replace"
+	if _, ok := secret.Data["configData"]; !ok {
+		if _, ok := secret.Data["rclone.conf"]; !ok {
+			op = "add"
+		} else {
+			path = "/data/rclone.conf"
+		}
+	}
+
+	// Create the patch payload
+	patch := []struct {
+		Op    string `json:"op"`
+		Path  string `json:"path"`
+		Value string `json:"value"`
+	}{{
+		Op:    op,
+		Path:  path,
+		Value: base64.StdEncoding.EncodeToString([]byte(serializedConfig)),
+	}}
+
+	patchBytes, err := json.Marshal(patch)
+	if err != nil {
+		klog.Warningf("Failed to marshal patch: %v", err)
+		return
+	}
+
+	// Create the HTTP request
+	url := fmt.Sprintf("https://%s:%s/api/v1/namespaces/%s/secrets/%s", host, port, namespace, secretName)
+	request, err := http.NewRequest("PATCH", url, bytes.NewBuffer(patchBytes))
+	if err != nil {
+		klog.Warningf("Failed to create request: %v", err)
+		return
+	}
+
+	request.Header.Set("Authorization", "Bearer "+string(token))
+	request.Header.Set("Content-Type", "application/json-patch+json")
+
+	// Create the HTTP client
+	patchResponse, err := client.Do(request)
+	if err != nil {
+		klog.Warningf("Failed to update secret: %v", err)
+		return
+	}
+	defer patchResponse.Body.Close()
+
+	if patchResponse.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(patchResponse.Body)
+		klog.Warningf("Failed to update secret: %s", string(body))
+	}
+}
 
 const (
 	paramCacheDir              = "cache_dir"
@@ -65,11 +172,13 @@ var reservedParams = map[string]bool{
 // mountContext stores context information for each mount with direct rclone objects
 type mountContext struct {
 	context.Context
-	mountPoint *mountlib.MountPoint // Direct access to rclone mount point
-	remoteName string               // Created remote name (for backwards compatibility)
-	remotes    []string             // Remotes loaded for nested remotes
-	cancel     context.CancelFunc   // Context cancellation for VFS goroutines
-	ctx        context.Context      // Context for mount goroutines
+	mountPoint   *mountlib.MountPoint // Direct access to rclone mount point
+	remoteName   string               // Created remote name (for backwards compatibility)
+	remotes      []string             // Remotes loaded for nested remotes
+	cancel       context.CancelFunc   // Context cancellation for VFS goroutines
+	ctx          context.Context      // Context for mount goroutines
+	refreshTicker *time.Ticker
+	stopRefresh   chan struct{}
 }
 
 // NodeServer implements the CSI Node service
@@ -753,6 +862,14 @@ func extractVolumeMountOptions(mountOptions []string) (map[string]string, error)
 
 // unmountVolume unmounts the volume and performs cleanup
 func (ns *NodeServer) unmountVolume(mc *mountContext, targetPath string) error {
+	if mc != nil {
+		if mc.refreshTicker != nil {
+			mc.refreshTicker.Stop()
+		}
+		if mc.stopRefresh != nil {
+			close(mc.stopRefresh)
+		}
+	}
 	if mc != nil && mc.mountPoint != nil {
 		// Wait for cache sync
 		waitForVFSCacheSync(mc)
@@ -888,14 +1005,35 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	}
 
 	mountSuccess = true
-
+	// Update the secret with the refreshed token
+	secretName := req.GetVolumeContext()["csi.storage.k8s.io/node-publish-secret-name"]
+	var refreshTicker *time.Ticker
+	var stopRefresh chan struct{}
+	if secretName != "" {
+		namespace := os.Getenv("POD_NAMESPACE")
+		refreshTicker = time.NewTicker(1 * time.Hour)
+		stopRefresh = make(chan struct{})
+		go func() {
+			defer refreshTicker.Stop()
+			for {
+				select {
+				case <-refreshTicker.C:
+					ns.updateSecretWithRefreshedToken(secretName, namespace)
+				case <-stopRefresh:
+					return
+				}
+			}
+		}()
+	}
 	// Store mount context
 	ns.setMountContext(targetPath, &mountContext{
-		mountPoint: mountPoint,
-		remoteName: pvp.remoteName,
-		remotes:    remotes,
-		cancel:     cancel,
-		ctx:        ctx,
+		mountPoint:    mountPoint,
+		remoteName:    pvp.remoteName,
+		remotes:       remotes,
+		cancel:        cancel,
+		ctx:           ctx,
+		refreshTicker: refreshTicker,
+		stopRefresh:   stopRefresh,
 	})
 
 	klog.V(2).Infof("Successfully mounted volume %s to %s (remote: %s)", volumeID, targetPath, pvp.remoteName)
